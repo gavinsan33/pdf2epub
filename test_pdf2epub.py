@@ -70,7 +70,31 @@ def run(scanned, per_page):
         print(f"ok scanned={scanned} per_page={per_page}")
 
 
+def test_paragraphs():
+    """Indented rows and dialogue dashes start paragraphs; a sentence split across pages is rejoined."""
+    with tempfile.TemporaryDirectory() as d:
+        pdf, epub = Path(d, "p.pdf"), Path(d, "p.epub")
+        filler = [(90, "Filler starts a paragraph")] + [(72, f"and goes on line {i}") for i in range(8)] + [(72, "then ends.")]
+        pages = [filler + [(90, "Alpha begins here and goes on"), (72, "until it ends."), (90, "— Hello there."),
+                           (90, "— Yes, said Bob."), (90, "Beta starts here and does not"), (72, "stop on this page")],
+                 [(72, "but on the next one.")] + filler]
+        src = pymupdf.open()
+        for rows in pages:
+            p = src.new_page()
+            for i, (x, t) in enumerate(rows):
+                p.insert_text((x, 100 + 14 * i), t, fontsize=11, fontname="china-s")  # has the em dash
+        src.save(pdf)
+        pdf2epub.main([str(pdf), "-o", str(epub), "-j", "1", "--no-cover"])
+        html = zipfile.ZipFile(epub).read("OEBPS/c0000.xhtml").decode()
+        ps = [re.sub(r"<[^>]+>", "", p) for p in re.findall(r"<p>(.*?)</p>", html)]
+        assert "Alpha begins here and goes on until it ends." in ps, ps
+        assert "— Hello there." in ps and "— Yes, said Bob." in ps, ps
+        assert "Beta starts here and does not stop on this page but on the next one." in ps, ps
+        print("ok paragraphs")
+
+
 if __name__ == "__main__":
+    test_paragraphs()
     for scanned in (False, True):
         for per_page in (False, True):
             run(scanned, per_page)

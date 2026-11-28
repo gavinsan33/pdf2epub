@@ -84,7 +84,7 @@ def find_figures(page, text_rects):
 
 
 def extract(pno):
-    """Return (pno, blocks, used_ocr). Block: ('text', str, size, y) or ('img', bytes, ext, y)."""
+    """Return (pno, blocks, used_ocr, seen). Block: ('text', str, size, y, nums, indented, caps) or ('img', bytes, ext, y)."""
     page = _doc[pno]
     area = page.rect.get_area()
     tp, ocr = None, False
@@ -121,33 +121,63 @@ def extract(pno):
                 [l for l in lines if not f.contains(l[2])], r) for lines, r in texts) if ls]
     blocks, seen = [], []  # seen: page numbers spotted on this page, for working out the print offset
     h = page.rect.height
-    for lines, r in texts:
-        text = ""
-        for t, _, _ in lines:
-            if text.endswith("-") and t[:1].islower():
-                text = text[:-1] + t
-            else:
-                text = f"{text} {t}" if text else t
-        top, bottom = lines[0][2].y1 < MARGIN * h, lines[-1][2].y0 > (1 - MARGIN) * h
-        if top or bottom:
-            whole = pagenum(re.sub(r"(?i)^page\s+", "", text))
+    # body text's left edge; a row starting a little right of it is a paragraph indent
+    xs = Counter(round(lr.x0) for lines, _ in texts for _, _, lr in lines)
+    left = xs.most_common(1)[0][0] if xs else 0
+
+    def starts_para(ln):  # indented, or a dialogue dash (French/Spanish/Russian typesetting)
+        return left + 4 < ln[2].x0 < left + 40 or ln[0][:2] in ("— ", "– ")
+
+    for bi, (lines, r) in enumerate(texts):
+        text = join([t for t, _, _ in lines])
+        in_top, in_bottom = lines[0][2].y1 < MARGIN * h, lines[-1][2].y0 > (1 - MARGIN) * h
+        # first/last block counts too: page numbers often sit outside a fixed margin
+        top, bottom = in_top or bi == 0, in_bottom or bi == len(texts) - 1
+        whole = pagenum(re.sub(r"(?i)^page\s+", "", text)) if top or bottom else None
+        if in_top or in_bottom:
             if whole is not None or re.fullmatch(r"[ivxlc]+", text.strip(" -–—.").lower()):
                 if whole is not None:
                     seen.append(whole)
                 continue
-        # a number fused onto a running header or paragraph; stripped later if it matches the page
-        nums = []
-        if top and (m := re.match(r"(\S{1,6})\s+", text)) and (v := pagenum(m.group(1))) is not None:
-            nums.append(("head", v, len(m.group(0))))
-        if bottom and (m := re.search(r"\s+(\S{1,6})$", text)) and (v := pagenum(m.group(1))) is not None:
-            nums.append(("tail", v, len(m.group(0))))
-        seen += [v for _, v, _ in nums]
-        blocks.append(("text", text, statistics.median(s for _, s, _ in lines), r.y0, nums))
+        # split the block where a new row starts indented (several paragraphs in one block)
+        groups, prev = [[]], None
+        for ln in lines:
+            row = prev is None or ln[2].y0 > prev.y0 + prev.height / 2
+            if row and prev is not None and starts_para(ln):
+                groups.append([])
+            groups[-1].append(ln)
+            prev = ln[2]
+        for gi, g in enumerate(groups):
+            text = join([t for t, _, _ in g])
+            # a number fused onto a running header or paragraph; stripped later if it matches the page
+            nums = []
+            if whole is not None:
+                nums.append(("whole", whole, len(text)))
+            else:
+                if top and gi == 0 and (m := re.match(r"(\S{1,6})\s+", text)) and (v := pagenum(m.group(1))) is not None:
+                    nums.append(("head", v, len(m.group(0))))
+                if bottom and gi == len(groups) - 1 and (m := re.search(r"\s+(\S{1,6})$", text)) and (v := pagenum(m.group(1))) is not None:
+                    nums.append(("tail", v, len(m.group(0))))
+            seen += [v for _, v, _ in nums]
+            caps = sum(c.isupper() for c in text) >= 0.8 * sum(c.isalpha() for c in text)
+            blocks.append(("text", text, statistics.median(s for _, s, _ in g), g[0][2].y0, nums,
+                           starts_para(g[0]), caps))
     for _, data, ext, r in imgs:
         # place the image before the first text block that starts below it
         i = next((i for i, b in enumerate(blocks) if b[0] == "text" and b[3] > r.y0), len(blocks))
         blocks.insert(i, ("img", data, ext, r.y0))
     return pno, blocks, ocr, seen
+
+
+def join(lines):
+    """Join a paragraph's lines, undoing end-of-line hyphenation."""
+    text = ""
+    for t in lines:
+        if text.endswith("-") and t[:1].islower():
+            text = text[:-1] + t
+        else:
+            text = f"{text} {t}" if text else t
+    return text
 
 
 def pagenum(tok):
@@ -171,8 +201,8 @@ def strip_pagenums(pages, seen):
                 continue
             text = b[1]
             for side, v, n in b[4]:
-                if v - (pno + 1) == offset:
-                    text = text[n:] if side == "head" else text[:-n]
+                if v - (pno + 1) == offset or side == "whole":  # a lone number at a page edge is a (misread) page number
+                    text = "" if side == "whole" else text[n:] if side == "head" else text[:-n]
             blocks[i] = (*b[:1], text, *b[2:])
     for pno, blocks in pages:
         blocks[:] = [b for b in blocks if b[0] != "text" or b[1].strip()]
@@ -196,6 +226,7 @@ img { max-width: 100%; height: auto; } .page { break-before: page; }
 END = re.compile(r"[.!?:;\"”’)\]]$")
 
 
+
 def build(pages, per_page, offset):
     """Turn page blocks into chapters [(title, xhtml_body)], images {name: bytes}, page targets."""
     sizes = [b[2] for _, blocks in pages for b in blocks if b[0] == "text" for _ in b[1].split()]
@@ -210,7 +241,7 @@ def build(pages, per_page, offset):
             chapters.append((label, "\n".join(cur)))
         cur, cur_title = [], None
 
-    open_p = False  # last element of cur is an unfinished <p> that may continue on the next page
+    open_p, prev = False, ""  # last element of cur is a <p> (with text prev) that a later block may continue
     for pno, blocks in pages:
         n = pno + 1
         # printed page number; front matter before page 1 (roman numerals) gets none
@@ -239,12 +270,19 @@ def build(pages, per_page, offset):
                 open_p = False
             else:
                 t = html.escape(b[1])
-                if first and open_p and not per_page and t[:1].islower():
-                    cur[-1] = cur[-1][:-4] + f" {marker}{t}</p>"  # paragraph continues across the page break
-                    marker, first, open_p = "", False, not END.search(b[1])
+                # an unindented block continues the previous paragraph if that one didn't finish
+                if open_p and cur[-1].endswith("</p>") and not b[5] and not b[6] and (not first or not per_page) and (
+                        t[:1].islower() or not END.search(prev)):
+                    m = marker if first else ""
+                    if prev.endswith("-") and t[:1].islower():
+                        cur[-1] = cur[-1][:-5] + f"{m}{t}</p>"
+                    else:
+                        cur[-1] = cur[-1][:-4] + f" {m}{t}</p>"
+                    prev = prev + t
+                    marker, first = "", False
                     continue
                 el = f"<p>{t}</p>"
-                open_p = not END.search(b[1])
+                open_p, prev = not b[6], b[1]  # all-caps lines (running headers, labels) stand alone
             if first:
                 el = (f'<div class="page">{marker}</div>' if per_page else marker) + el
                 first = False
@@ -253,6 +291,7 @@ def build(pages, per_page, offset):
             cur.append(f'<div class="page">{marker}</div>' if per_page else marker)
         if per_page and label:
             cur.append(f'<p class="pgnum">{label}</p>')
+            open_p = False
         if label:
             pagelist.append((n, label))
     flush(pages[-1][0] + 1 if pages else 0)
