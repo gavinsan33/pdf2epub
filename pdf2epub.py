@@ -307,13 +307,16 @@ def write_epub(out, chapters, images, pagelist, meta, cover):
 </package>""")
 
 
+LANGS = {"en": "eng", "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "pt": "por", "nl": "nld"}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pdf", type=Path)
     ap.add_argument("-o", "--output", type=Path, help="output .epub (default: next to the PDF)")
     ap.add_argument("--per-page", action="store_true", help="keep page boundaries: one section per PDF page")
-    ap.add_argument("--ocr-lang", default="eng", help="tesseract language(s), e.g. eng or eng+deu (default: eng)")
-    ap.add_argument("--lang", default="en", help="book language code for the EPUB (default: en)")
+    ap.add_argument("--ocr-lang", help="tesseract language(s), e.g. fra or eng+deu (default: from --lang, else eng)")
+    ap.add_argument("--lang", help="book language code for the EPUB, e.g. fr (default: from --ocr-lang, else en)")
     ap.add_argument("--dpi", type=int, default=300, help="OCR resolution (default: 300)")
     ap.add_argument("--img-dpi", type=int, default=150, help="resolution for figures cropped from scans (default: 150)")
     ap.add_argument("--force-ocr", action="store_true", help="OCR every page even if it has embedded text")
@@ -325,6 +328,8 @@ def main(argv=None):
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count(), help="parallel workers (default: all cores)")
     a = ap.parse_args(argv)
 
+    a.ocr_lang = a.ocr_lang or LANGS.get(a.lang or "en", "eng")
+    a.lang = a.lang or {v: k for k, v in LANGS.items()}.get(a.ocr_lang.split("+")[0], "en")
     doc = pymupdf.open(a.pdf)
     if doc.needs_pass:
         sys.exit("PDF is encrypted")
@@ -337,6 +342,10 @@ def main(argv=None):
     if not a.no_ocr and pymupdf.get_tessdata() is None:
         sys.exit("Tesseract language data not found: install tesseract or set TESSDATA_PREFIX")
 
+    if not a.force_ocr and not a.no_ocr:
+        # ponytail: whole-document vote; a born-digital PDF with a few scanned pages inserted loses their text
+        if sum(len(doc[p].get_text().strip()) >= 20 for p in pnos) > len(pnos) / 2:
+            a.no_ocr = True  # pages without text are blank or pictures, OCR would only add garbage
     results, seen = {}, {}
     with ProcessPoolExecutor(max(1, a.jobs), initializer=_init, initargs=(str(a.pdf), a)) as ex:
         for i, (pno, blocks, ocr, nums) in enumerate(ex.map(extract, pnos), 1):
