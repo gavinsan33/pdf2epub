@@ -18,6 +18,6 @@ Or run it without installing: `./pdf2epub.py ...`
     pdf2epub scan.pdf --ocr-lang eng+deu --lang de -o out.epub
     pdf2epub --help
 
-Page numbers are always kept as EPUB page-list markers, so readers can jump to "page 42" even in continuous mode.
+Printed page numbers are removed from the text. With `--per-page` they appear at the bottom of each page instead. Either way they are kept as EPUB page-list markers (using the printed numbering), so readers can jump to "page 42".
 
 Test: `uv run --with pymupdf --with numpy python test_pdf2epub.py`
