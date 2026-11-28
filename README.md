@@ -15,8 +15,13 @@ Or run it without installing: `./pdf2epub.py ...`
 ## Usage
     pdf2epub book.pdf                 # -> book.epub, continuous text
     pdf2epub book.pdf --per-page      # one section per PDF page
+    pdf2epub scan.pdf --lang fr       # French book (OCR uses fra)
     pdf2epub scan.pdf --ocr-lang eng+deu --lang de -o out.epub
     pdf2epub --help
+
+Scans that already carry a text layer (e.g. Internet Archive PDFs) use it and aren't re-OCR'd; `--force-ocr` overrides that, so pass the book's language with it.
+
+Paragraphs are rebuilt from indentation and French/Spanish dialogue dashes, and rejoined across blocks and pages.
 
 Printed page numbers are removed from the text. With `--per-page` they appear at the bottom of each page instead. Either way they are kept as EPUB page-list markers (using the printed numbering), so readers can jump to "page 42".
 
