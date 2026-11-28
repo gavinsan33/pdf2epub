@@ -16,6 +16,7 @@ import statistics
 import sys
 import uuid
 import zipfile
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -25,6 +26,7 @@ import numpy as np
 import pymupdf
 
 FULL_PAGE = 0.8  # an image covering this much of the page is the scan itself
+MARGIN = 0.12  # top/bottom fraction of the page where page numbers live
 _doc = None
 _opts = None
 
@@ -103,7 +105,7 @@ def extract(pno):
         lines = []
         for ln in b["lines"]:
             t = "".join(s["text"] for s in ln["spans"]).strip()
-            if t and not junk(t):
+            if t and (not junk(t) or pagenum(t) is not None):
                 size = max(s["size"] for s in ln["spans"])
                 lines.append((t, size, pymupdf.Rect(ln["bbox"])))
         if lines:
@@ -117,7 +119,7 @@ def extract(pno):
             # labels inside a figure are already in the picture
             texts = [(ls, r) for ls, r in ((
                 [l for l in lines if not f.contains(l[2])], r) for lines, r in texts) if ls]
-    blocks = []
+    blocks, seen = [], []  # seen: page numbers spotted on this page, for working out the print offset
     h = page.rect.height
     for lines, r in texts:
         text = ""
@@ -126,15 +128,55 @@ def extract(pno):
                 text = text[:-1] + t
             else:
                 text = f"{text} {t}" if text else t
-        # drop bare page numbers in the top/bottom margin
-        if (r.y1 < 0.12 * h or r.y0 > 0.88 * h) and re.fullmatch(r"[\W\d]*\d[\W\d]*|[ivxlc]+", text.lower()):
-            continue
-        blocks.append(("text", text, statistics.median(s for _, s, _ in lines), r.y0))
+        top, bottom = lines[0][2].y1 < MARGIN * h, lines[-1][2].y0 > (1 - MARGIN) * h
+        if top or bottom:
+            whole = pagenum(re.sub(r"(?i)^page\s+", "", text))
+            if whole is not None or re.fullmatch(r"[ivxlc]+", text.strip(" -–—.").lower()):
+                if whole is not None:
+                    seen.append(whole)
+                continue
+        # a number fused onto a running header or paragraph; stripped later if it matches the page
+        nums = []
+        if top and (m := re.match(r"(\S{1,6})\s+", text)) and (v := pagenum(m.group(1))) is not None:
+            nums.append(("head", v, len(m.group(0))))
+        if bottom and (m := re.search(r"\s+(\S{1,6})$", text)) and (v := pagenum(m.group(1))) is not None:
+            nums.append(("tail", v, len(m.group(0))))
+        seen += [v for _, v, _ in nums]
+        blocks.append(("text", text, statistics.median(s for _, s, _ in lines), r.y0, nums))
     for _, data, ext, r in imgs:
         # place the image before the first text block that starts below it
         i = next((i for i, b in enumerate(blocks) if b[0] == "text" and b[3] > r.y0), len(blocks))
         blocks.insert(i, ("img", data, ext, r.y0))
-    return pno, blocks, ocr
+    return pno, blocks, ocr, seen
+
+
+def pagenum(tok):
+    """Value of a page-number token, tolerating common OCR digit misreads, else None."""
+    t = tok.strip(" -–—.,:;()[]|·•*").translate(str.maketrans("lIoO", "1100"))
+    return int(t) if t.isdigit() and len(t) <= 4 else None
+
+
+def strip_pagenums(pages, seen):
+    """Find the printed-vs-PDF page offset, strip matching numbers fused into text.
+
+    Returns the offset (printed = pdf_page + offset) or None if no consistent numbering.
+    """
+    votes = Counter(v - (pno + 1) for pno, vals in seen.items() for v in vals)
+    offset, count = votes.most_common(1)[0] if votes else (None, 0)
+    if count < max(2, len(pages) // 5):
+        return None
+    for pno, blocks in pages:
+        for i, b in enumerate(blocks):
+            if b[0] != "text":
+                continue
+            text = b[1]
+            for side, v, n in b[4]:
+                if v - (pno + 1) == offset:
+                    text = text[n:] if side == "head" else text[:-n]
+            blocks[i] = (*b[:1], text, *b[2:])
+    for pno, blocks in pages:
+        blocks[:] = [b for b in blocks if b[0] != "text" or b[1].strip()]
+    return offset
 
 
 XHTML = """<?xml version="1.0" encoding="utf-8"?>
@@ -149,11 +191,12 @@ XHTML = """<?xml version="1.0" encoding="utf-8"?>
 CSS = """body { margin: 0 2%; } p { text-indent: 1.2em; margin: 0 0 .4em; text-align: justify; }
 h2 { text-align: center; margin: 1.2em 0 .6em; } figure { margin: 1em 0; text-align: center; }
 img { max-width: 100%; height: auto; } .page { break-before: page; }
+.pgnum { text-align: center; text-indent: 0; margin-top: 1.5em; font-size: .85em; }
 """
 END = re.compile(r"[.!?:;\"”’)\]]$")
 
 
-def build(pages, per_page, lang, title):
+def build(pages, per_page, offset):
     """Turn page blocks into chapters [(title, xhtml_body)], images {name: bytes}, page targets."""
     sizes = [b[2] for _, blocks in pages for b in blocks if b[0] == "text" for _ in b[1].split()]
     body = statistics.median(sizes) if sizes else 10
@@ -170,11 +213,13 @@ def build(pages, per_page, lang, title):
     open_p = False  # last element of cur is an unfinished <p> that may continue on the next page
     for pno, blocks in pages:
         n = pno + 1
+        # printed page number; front matter before page 1 (roman numerals) gets none
+        label = n if offset is None else (n + offset if n + offset > 0 else None)
         if per_page or (not cur) or (len(cur) > 400 and not open_p):
             flush(n - 1)
             start = n
             open_p = False
-        marker = f'<span epub:type="pagebreak" role="doc-pagebreak" id="p{n}" title="{n}"/>'
+        marker = f'<span epub:type="pagebreak" role="doc-pagebreak" id="p{n}" title="{label or ''}"/>'
         first = True
         for b in blocks:
             if b[0] == "img":
@@ -205,8 +250,11 @@ def build(pages, per_page, lang, title):
                 first = False
             cur.append(el)
         if first:  # empty page still gets a page-list target
-            cur.append(marker)
-        pagelist.append(n)
+            cur.append(f'<div class="page">{marker}</div>' if per_page else marker)
+        if per_page and label:
+            cur.append(f'<p class="pgnum">{label}</p>')
+        if label:
+            pagelist.append((n, label))
     flush(pages[-1][0] + 1 if pages else 0)
     return chapters, images, pagelist
 
@@ -240,7 +288,7 @@ def write_epub(out, chapters, images, pagelist, meta, cover):
             manifest.append('<item id="cover" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>')
             cover_meta = '<meta name="cover" content="cover"/>'
         toc = "".join(f'<li><a href="c{i:04d}.xhtml">{e(label)}</a></li>' for i, (label, _) in enumerate(chapters))
-        plist = "".join(f'<li><a href="{page_file[n]}#p{n}">{n}</a></li>' for n in pagelist if n in page_file)
+        plist = "".join(f'<li><a href="{page_file[n]}#p{n}">{label}</a></li>' for n, label in pagelist if n in page_file)
         nav = (f'<nav epub:type="toc" id="toc"><h1>Contents</h1><ol>{toc}</ol></nav>'
                f'<nav epub:type="page-list" hidden=""><ol>{plist}</ol></nav>')
         z.writestr("OEBPS/nav.xhtml", XHTML.format(lang=lang, title="Contents", body=nav))
@@ -289,15 +337,16 @@ def main(argv=None):
     if not a.no_ocr and pymupdf.get_tessdata() is None:
         sys.exit("Tesseract language data not found: install tesseract or set TESSDATA_PREFIX")
 
-    results = {}
+    results, seen = {}, {}
     with ProcessPoolExecutor(max(1, a.jobs), initializer=_init, initargs=(str(a.pdf), a)) as ex:
-        for i, (pno, blocks, ocr) in enumerate(ex.map(extract, pnos), 1):
-            results[pno] = blocks
+        for i, (pno, blocks, ocr, nums) in enumerate(ex.map(extract, pnos), 1):
+            results[pno], seen[pno] = blocks, nums
             print(f"\r[{i}/{len(pnos)}] page {pno + 1}{' (OCR)' if ocr else ''}   ", end="", file=sys.stderr)
     print(file=sys.stderr)
 
     pages = [(p, results[p]) for p in pnos]
-    chapters, images, pagelist = build(pages, a.per_page, a.lang, a.title)
+    offset = strip_pagenums(pages, seen)
+    chapters, images, pagelist = build(pages, a.per_page, offset)
     md = doc.metadata or {}
     from datetime import datetime, timezone
     meta = {"lang": a.lang,
