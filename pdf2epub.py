@@ -223,8 +223,20 @@ h2 { text-align: center; margin: 1.2em 0 .6em; } figure { margin: 1em 0; text-al
 img { max-width: 100%; height: auto; } .page { break-before: page; }
 .pgnum { text-align: center; text-indent: 0; margin-top: 1.5em; font-size: .85em; }
 """
-END = re.compile(r"[.!?:;\"”’)\]]$")
+END = re.compile(r"[.!?:;\"”’»…)\]]$")
 
+
+def heading(b, body):
+    text = b[1].strip()
+    if len(text) >= 120 or text[:1] in "—–-|" or re.search(r"[.,;!?|]$|\|", text):
+        return False
+    letters = sum(c.isalpha() for c in text.replace(" ", ""))
+    if letters < 3 or letters < 0.7 * len(text.replace(" ", "")):
+        return False
+    words = [w for w in text.split() if any(c.isalpha() for c in w)]
+    if sum(len(w) <= 2 for w in words) > len(words) / 2:  # OCR noise: "ni pr", "Li EE Re"
+        return False
+    return b[2] >= 1.35 * body or (b[2] >= 1.15 * body and b[6])
 
 
 def build(pages, per_page, offset):
@@ -258,7 +270,7 @@ def build(pages, per_page, offset):
                 images[name] = b[1]
                 el = f'<figure><img src="{name}" alt=""/></figure>'
                 open_p = False
-            elif b[2] >= 1.35 * body and len(b[1]) < 120:
+            elif heading(b, body):
                 if not per_page and cur and not first:
                     flush(n)
                     start = n
